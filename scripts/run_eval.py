@@ -1063,6 +1063,24 @@ def parse_tool_calls(output: str, benchmark: str) -> List[Dict[str, Any]]:
 # Inference
 # ────────────────────────────────────────────────────────────────
 
+def _request_extra_body(
+    enable_thinking: Optional[bool],
+    extra_body: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Fields the OpenAI client adds to the request body (``extra_body``).
+
+    ``enable_thinking`` sets vLLM's ``chat_template_kwargs``; ``extra_body``
+    (from ``--extra-body``) is merged in after it, for provider-specific
+    fields such as the DeepSeek API's ``thinking``.
+    """
+    body: Dict[str, Any] = {}
+    if enable_thinking is not None:
+        body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+    if extra_body:
+        body.update(extra_body)
+    return body or None
+
+
 def run_single_pass(
     sample: Dict[str, Any],
     client: OpenAI,
@@ -1072,6 +1090,7 @@ def run_single_pass(
     use_fc: bool,
     no_system_prompt: bool = False,
     enable_thinking: Optional[bool] = None,
+    extra_body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Run one round of inference for a sample. Returns prediction dict.
 
@@ -1086,6 +1105,9 @@ def run_single_pass(
     template in non-thinking mode (models trained/evaluated under that
     setting per their papers — MUA-RL uses non-thinking, Qwen3 recommended
     default for tool calling is non-thinking).
+
+    ``extra_body``: extra request-body fields, merged in after
+    ``enable_thinking`` (see ``_request_extra_body``).
     """
     messages = build_messages(sample, no_system_prompt=no_system_prompt, use_fc=use_fc)
 
@@ -1109,10 +1131,9 @@ def run_single_pass(
         kwargs["temperature"] = temperature
         kwargs["max_tokens"] = max_tokens
 
-    if enable_thinking is not None:
-        kwargs["extra_body"] = {
-            "chat_template_kwargs": {"enable_thinking": enable_thinking}
-        }
+    request_extra = _request_extra_body(enable_thinking, extra_body)
+    if request_extra:
+        kwargs["extra_body"] = request_extra
 
     fc_name_map: Dict[str, str] = {}
     if use_fc and sample["tools"]:
@@ -1177,6 +1198,7 @@ def run_transition_pass(
     error_message: str,
     no_system_prompt: bool = False,
     enable_thinking: Optional[bool] = None,
+    extra_body: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """2-pass transient-failure evaluation.
 
@@ -1192,6 +1214,7 @@ def run_transition_pass(
     pass1 = run_single_pass(
         sample, client, model_name, temperature, max_tokens, use_fc,
         no_system_prompt=no_system_prompt, enable_thinking=enable_thinking,
+        extra_body=extra_body,
     )
 
     if pass1.get("error") or not pass1.get("tool_calls"):
@@ -1226,10 +1249,9 @@ def run_transition_pass(
     else:
         kwargs["temperature"] = temperature
         kwargs["max_tokens"] = max_tokens
-    if enable_thinking is not None:
-        kwargs["extra_body"] = {
-            "chat_template_kwargs": {"enable_thinking": enable_thinking}
-        }
+    request_extra = _request_extra_body(enable_thinking, extra_body)
+    if request_extra:
+        kwargs["extra_body"] = request_extra
     fc_name_map: Dict[str, str] = {}
     if use_fc and sample["tools"]:
         kwargs["tools"], fc_name_map = _build_fc_tools(sample["tools"])
@@ -1294,6 +1316,7 @@ def run_file(
     no_system_prompt: bool = False,
     enable_thinking: Optional[bool] = None,
     sample_seed: Optional[int] = None,
+    extra_body: Optional[Dict[str, Any]] = None,
 ) -> Tuple[int, int, int]:
     """Run inference for all samples in one jsonl file.
 
@@ -1362,12 +1385,14 @@ def run_file(
                 error_message=transition_error_message,
                 no_system_prompt=no_system_prompt,
                 enable_thinking=enable_thinking,
+                extra_body=extra_body,
             )
         else:
             pred = run_single_pass(
                 s, client, model_name, temperature, max_tokens, use_fc,
                 no_system_prompt=no_system_prompt,
                 enable_thinking=enable_thinking,
+                extra_body=extra_body,
             )
         return idx, s, pred
 
@@ -1420,6 +1445,17 @@ def run_file(
 # ────────────────────────────────────────────────────────────────
 # CLI
 # ────────────────────────────────────────────────────────────────
+
+def _json_object(text: str) -> Dict[str, Any]:
+    """argparse type for --extra-body: a JSON object."""
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise argparse.ArgumentTypeError(f"not valid JSON: {e}") from e
+    if not isinstance(value, dict):
+        raise argparse.ArgumentTypeError("must be a JSON object")
+    return value
+
 
 def main():
     parser = argparse.ArgumentParser(description="AgentRobustBench inference runner.")
@@ -1479,6 +1515,12 @@ def main():
              "REQUIRED for Qwen3 family (MUA-RL-8B/14B/32B, LoopTool-8B/32B, "
              "Qwen3-*-Instruct) to match the non-thinking eval setting used "
              "in their papers.",
+    )
+    parser.add_argument(
+        "--extra-body", type=_json_object, default=None,
+        help="JSON object added to every request body, e.g. "
+             "'{\"thinking\": {\"type\": \"disabled\"}}' to turn off thinking "
+             "on the DeepSeek API. Applied after --enable/--disable-thinking.",
     )
     parser.add_argument(
         "--mode", choices=("single", "transition"), default="single",
@@ -1561,6 +1603,7 @@ def main():
             limit=args.limit,
             no_system_prompt=args.no_system_prompt,
             enable_thinking=args.enable_thinking,
+            extra_body=args.extra_body,
         )
         summary.append({
             "file": f.name,
@@ -1584,7 +1627,8 @@ def main():
 
     # Persist summary
     (output_dir / "_run_summary.json").write_text(
-        json.dumps({"model": args.model_name, "files": summary,
+        json.dumps({"model": args.model_name, "extra_body": args.extra_body,
+                    "files": summary,
                     "elapsed_sec": elapsed}, indent=2),
         encoding="utf-8",
     )
